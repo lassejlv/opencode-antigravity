@@ -69,7 +69,7 @@ When Antigravity asks for approval (edits and commands in its default mode), the
 }
 ```
 
-"Always allow" saves `<kind>:*` for the session. When Antigravity asks a multiple-choice question, it appears as an OpenCode form.
+"Always allow" saves the pattern `<kind>:*`. When Antigravity asks a multiple-choice question, it appears as an OpenCode form.
 
 ### Options
 
