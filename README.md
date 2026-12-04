@@ -15,7 +15,7 @@ The 1 December 2026 terms forbid using Antigravity credentials outside the offic
 | --- | --- |
 | Unmodified `agy acp`, Antigravity's own sign-in | Starts the installed `agy acp`. Never reads, stores or forwards OAuth tokens. |
 | Antigravity owns the system prompt | Sends no OpenCode system prompt, agent instructions, `AGENTS.md`, skills or MCP servers (the `context` hook empties them, and the model ignores everything but the new prompt). |
-| Antigravity owns the tools and the loop | Offers none of OpenCode's tools. Antigravity's tool calls appear in OpenCode as provider-executed tool parts, which OpenCode shows but never runs. |
+| Antigravity owns the tools and the loop | OpenCode's tools are never offered as model tools, so OpenCode's agent loop never drives Antigravity. Antigravity's tool calls appear in OpenCode as provider-executed tool parts, which OpenCode shows but never runs. With the opt-in `opencodeTools` option, OpenCode's tools reach Antigravity as an MCP server (see [OpenCode tools](#opencode-tools)); Antigravity's own loop still decides when to call them. |
 | Antigravity owns the history | Sends only the new user prompt. Continuing a session reopens the Antigravity conversation with ACP `session/resume`, which does not replay history. A session with history Antigravity never saw (another model earlier, a fork, a lost conversation) is refused rather than replayed. |
 | Not a raw inference backend | Titles, compaction summaries and `session.generate` never reach Antigravity: titles come from Antigravity's own title or your first line, and compaction only writes a local marker. Requests without a new user prompt are refused, and OpenCode's automatic retries are off for this provider. |
 
@@ -71,6 +71,28 @@ When Antigravity asks for approval (edits and commands in its default mode), the
 
 "Always allow" saves the pattern `<kind>:*`. When Antigravity asks a multiple-choice question, it appears as an OpenCode form.
 
+### OpenCode tools
+
+With `"opencodeTools": true` the plugin gives Antigravity OpenCode's tools: shell, read/edit/write, glob/grep, question, subagent, skills, websearch/webfetch, the browser, automations, image generation and every MCP server configured in OpenCode (Paper, Executor, …).
+
+- **How:** each session gets a local MCP server (`127.0.0.1`, random port, per-session secret token) passed to `agy acp` in `session/new` and `session/resume`. HTTP MCP servers need `agy acp --process-per-session`, which the plugin adds. Antigravity sees the tools as `mcp_opencode_<tool>`.
+- **Where they run:** inside OpenCode, in the OpenCode session, through the same executors OpenCode's own agent uses. OpenCode's permission rules apply (a `deny` rule blocks the call; `ask` prompts in OpenCode). Antigravity's own approval prompt for these calls is answered automatically so you aren't asked twice.
+- **Size limit:** Antigravity keeps only the smallest MCP tools up to a total size and silently drops the rest (measured: about 58,000 characters of declarations). The plugin therefore declares the smallest tools itself, compacted, up to `directBudget` (30,000 characters by default), plus two helpers that are always present: `tool_search` (find tools, read full descriptions and schemas) and `tool_call` (run any tool by name). Every tool stays reachable even when it isn't declared directly.
+- **Timeouts:** Antigravity gives one MCP call about 180 seconds. Long shell commands, subagents or a `question` you leave unanswered fail after that.
+
+This goes further than [pi-antigravity-thin-client](https://github.com/patlux/pi-antigravity-thin-client), which never passes Pi's tools to Antigravity. The terms list MCP servers among the supported ways to extend Antigravity, and Antigravity's loop stays in charge, but whether Google sees it that way is Google's call. It is off by default.
+
+```jsonc
+{
+  "package": "/path/to/opencode-antigravity",
+  "options": {
+    "opencodeTools": true,
+    // or filter by tool ID (`*` wildcards) and set the direct budget:
+    // "opencodeTools": { "exclude": ["paper_*"], "directBudget": 20000 },
+  },
+}
+```
+
 ### Options
 
 ```jsonc
@@ -83,6 +105,7 @@ When Antigravity asks for approval (edits and commands in its default mode), the
         "agyArgs": ["--sandbox"],        // extra flags for agy acp
         "mode": "accept-edits",          // Antigravity mode for new conversations: default, accept-edits, auto, plan
         "idleReleaseMinutes": 30,        // stop an idle agy acp after N minutes (0 = keep running, the default)
+        "opencodeTools": false,          // give Antigravity OpenCode's tools over MCP (see above)
       },
     },
   ],
@@ -105,6 +128,7 @@ When Antigravity asks for approval (edits and commands in its default mode), the
 - `src/model.ts` is an AI SDK v3 language model. It takes the new user prompt, runs one Antigravity turn and maps ACP `session/update` events to text, reasoning and provider-executed tool parts.
 - `src/bridge.ts` keeps one `agy acp` process, maps OpenCode sessions to Antigravity conversations (`session/new`, `session/resume`, `session/set_config_option` for model and thinking level), and routes permission requests and questions to OpenCode.
 - `src/acp.ts` is a small JSON-RPC client for `agy acp` over stdio.
+- `src/mcp.ts` is a minimal Streamable HTTP MCP server; `src/tools.ts` lists OpenCode's tools (`ctx.tool.list()`, Effect schemas converted to JSON Schema), picks the direct set, and runs calls with the session's ID, agent and current message.
 
 ## Development
 

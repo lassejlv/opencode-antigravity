@@ -8,6 +8,7 @@
         "@ai-sdk/provider": "3.0.19",
         "@opencode/plugin": "2.4.4",
         "@types/bun": "latest",
+        "effect": "4.1.0",
         "typescript": "^5.9.0",
       },
     },

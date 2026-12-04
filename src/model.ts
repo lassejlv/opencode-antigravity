@@ -211,7 +211,11 @@ function toolName(update: any): string {
 function toolInput(update: any): Record<string, unknown> {
   const input = update.rawInput ?? update.args
   const base = input && typeof input === "object" && !Array.isArray(input) ? { ...input } : input === undefined ? {} : { input }
-  if (typeof update.title === "string" && update.title && !("title" in base)) base.title = update.title
+  // agy adds a one-line `toolSummary` to MCP tool inputs; show it as the title instead.
+  const summary = typeof base.toolSummary === "string" ? base.toolSummary : undefined
+  delete base.toolSummary
+  const title = summary ?? update.title
+  if (typeof title === "string" && title && !("title" in base)) base.title = title
   return base
 }
 

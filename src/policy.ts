@@ -11,8 +11,11 @@
  * - `agy acp` owns the sign-in. The plugin never reads, stores or forwards OAuth tokens.
  * - Antigravity owns the system prompt. OpenCode's system prompt, agent instructions, AGENTS.md,
  *   skills and MCP servers are never sent.
- * - Antigravity owns the tools and the agent loop. OpenCode's tools are never offered; Antigravity's
- *   own tool calls are shown in OpenCode as provider-executed tool parts that OpenCode does not run.
+ * - Antigravity owns the tools and the agent loop. OpenCode's tools are never offered as model tools,
+ *   so OpenCode's loop never drives Antigravity; Antigravity's own tool calls are shown in OpenCode as
+ *   provider-executed tool parts that OpenCode does not run. The opt-in `opencodeTools` option adds
+ *   OpenCode's tools to Antigravity as an MCP server (a supported extension mechanism); Antigravity's
+ *   loop decides when to call them.
  * - Antigravity owns the conversation history. Only the new user prompt is sent. Earlier messages,
  *   compaction summaries or another model's history are never replayed.
  * - Antigravity is not a raw inference backend. Auxiliary requests (titles, compaction summaries,

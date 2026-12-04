@@ -3,6 +3,7 @@ import { Bridge, type BridgeOptions } from "./bridge.ts"
 import { type Catalog, type CatalogModel, defaultContext, listModels } from "./catalog.ts"
 import { KIND_HEADER, PROVIDER_ID } from "./model.ts"
 import { BRIDGE_KEY, createAntigravity } from "./sdk.ts"
+import { ToolRunner } from "./tools.ts"
 
 const PACKAGE = "aisdk:" + new URL("./sdk.ts", import.meta.url).href
 
@@ -48,7 +49,12 @@ export default {
       if (process.env.OPENCODE_AGY_DEBUG) console.error(`[opencode-antigravity] ${message}`, extra ?? "")
     }
 
-    const bridge = new Bridge(ctx as any, options, log)
+    const toolFilter = typeof options.opencodeTools === "object" ? options.opencodeTools : {}
+    const runner = options.opencodeTools ? new ToolRunner(ctx as any, toolFilter, log) : undefined
+    const bridge = new Bridge(ctx as any, options, log, runner && {
+      list: () => runner.list(),
+      call: (sessionID, agent, name, args, signal) => runner.call(sessionID, agent, name, args, signal),
+    })
     ;(globalThis as Record<symbol, unknown>)[BRIDGE_KEY] = bridge
 
     // Cache the model list per agy binary, so different installs (or a test stand-in) don't mix.
@@ -108,10 +114,12 @@ export default {
       { providerID: PROVIDER_ID },
     )
 
-    // Antigravity owns the system prompt and the tools: send neither.
+    // Antigravity owns the system prompt and the agent loop: send neither the system prompt nor tools
+    // as model tools. (With `opencodeTools`, OpenCode's tools reach Antigravity as an MCP server.)
     await ctx.session.hook(
       "context",
       (event) => {
+        bridge.setAgent(event.sessionID, event.agent)
         event.system = []
         event.tools = {}
       },

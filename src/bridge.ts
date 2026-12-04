@@ -1,7 +1,9 @@
 import { homedir } from "node:os"
 import path from "node:path"
 import { AcpConnection, AcpRpcError, resolveAgyBinary } from "./acp.ts"
+import { type McpCallResult, McpHttpServer, type McpTool } from "./mcp.ts"
 import { REPLAY_REFUSED, RESUME_FAILED, ThinClientPolicyError } from "./policy.ts"
+import type { ToolFilter } from "./tools.ts"
 
 export interface BridgeOptions {
   /** Path to the `agy` executable. Defaults to OPENCODE_AGY_BIN, PATH and the usual install locations. */
@@ -12,7 +14,23 @@ export interface BridgeOptions {
   mode?: string
   /** Stop the idle `agy acp` process after this many minutes without a turn. 0 keeps it running. */
   idleReleaseMinutes?: number
+  /**
+   * Offer OpenCode's tools to Antigravity as an MCP server named "opencode". Antigravity's own agent
+   * loop decides when to call them; they run inside OpenCode under OpenCode's permission rules.
+   * `true` exposes every tool; an object filters by tool ID. Off by default.
+   */
+  opencodeTools?: boolean | ToolFilter
 }
+
+/** Runs OpenCode tools on Antigravity's behalf. */
+export interface ToolHost {
+  list(): Promise<McpTool[]>
+  call(sessionID: string, agent: string, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<McpCallResult>
+}
+
+/** Antigravity names the MCP server's tools `mcp_<server>_<tool>`. */
+export const MCP_SERVER_NAME = "opencode"
+export const MCP_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`
 
 /** The subset of the plugin context the bridge needs, so tests can pass a fake. */
 export interface BridgeHost {
@@ -86,6 +104,10 @@ export class Bridge {
   private readonly titles = new Map<string, { agy?: string; ours?: string }>()
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
+  private mcp: McpHttpServer | undefined
+  private readonly endpoints = new Map<string, { url: string; token: string }>()
+  private readonly agents = new Map<string, string>()
+  private readonly bridgedCalls = new Set<string>()
 
   /** Called when Antigravity reports a context window size for a model. */
   onContextSize?: (model: string, size: number) => void
@@ -94,7 +116,39 @@ export class Bridge {
     private readonly host: BridgeHost,
     private readonly options: BridgeOptions = {},
     private readonly log: (message: string, extra?: Record<string, unknown>) => void = () => {},
+    private readonly toolHost?: ToolHost,
   ) {}
+
+  get toolsEnabled(): boolean {
+    return Boolean(this.options.opencodeTools) && this.toolHost !== undefined
+  }
+
+  /** The OpenCode agent of a session, captured from its latest model request. */
+  setAgent(sessionID: string, agent: string) {
+    this.agents.set(sessionID, agent)
+  }
+
+  private agyArgs(): string[] {
+    const args = [...(this.options.agyArgs ?? [])]
+    // HTTP MCP servers from the client need a worker process per session.
+    if (this.toolsEnabled && !args.includes("--process-per-session")) args.push("--process-per-session")
+    return args
+  }
+
+  private async mcpServers(sessionID: string): Promise<unknown[]> {
+    if (!this.toolsEnabled) return []
+    let endpoint = this.endpoints.get(sessionID)
+    if (!endpoint) {
+      this.mcp ??= new McpHttpServer(this.log)
+      const host = this.toolHost!
+      endpoint = await this.mcp.register({
+        list: () => host.list(),
+        call: (name, args, _meta, signal) => host.call(sessionID, this.agents.get(sessionID) ?? "build", name, args, signal),
+      })
+      this.endpoints.set(sessionID, endpoint)
+    }
+    return [{ type: "http", name: MCP_SERVER_NAME, url: endpoint.url, headers: [{ name: "Authorization", value: `Bearer ${endpoint.token}` }] }]
+  }
 
   get binary(): string {
     return resolveAgyBinary(this.options.agyBin)
@@ -107,7 +161,7 @@ export class Bridge {
     if (this.connection?.alive) return this.connection
     this.starting ??= AcpConnection.start({
       bin: this.binary,
-      args: this.options.agyArgs,
+      args: this.agyArgs(),
       cwd: homedir(),
       onRequest: (method, params) => this.handleRequest(method, params),
       onNotification: (method, params) => this.handleNotification(method, params),
@@ -150,6 +204,9 @@ export class Bridge {
     this.forms.clear()
     this.connection?.close()
     this.connection = undefined
+    this.mcp?.close()
+    this.mcp = undefined
+    this.endpoints.clear()
   }
 
   // --- sessions ----------------------------------------------------------------------------
@@ -179,7 +236,7 @@ export class Bridge {
         result = await connection.request("session/resume", {
           sessionId: record.agySessionId,
           cwd: record.cwd,
-          mcpServers: [],
+          mcpServers: await this.mcpServers(sessionID),
         })
       } catch (error) {
         this.log("session/resume failed", { sessionID, error: String(error) })
@@ -191,7 +248,7 @@ export class Bridge {
     if (hasHistory) throw new ThinClientPolicyError(REPLAY_REFUSED)
 
     const cwd = await this.sessionDirectory(sessionID)
-    const result = await connection.request("session/new", { cwd, mcpServers: [] })
+    const result = await connection.request("session/new", { cwd, mcpServers: await this.mcpServers(sessionID) })
     await this.host.storage.set(storageKey(sessionID), { agySessionId: result.sessionId, cwd } satisfies SessionRecord)
     const live = this.track(sessionID, result.sessionId, result)
     if (this.options.mode) await this.setOption(connection, live, "mode", this.options.mode)
@@ -282,6 +339,10 @@ export class Bridge {
   /** The OpenCode session was deleted: forget the mapping. Antigravity's conversation is left alone. */
   async forgetSession(sessionID: string) {
     this.titles.delete(sessionID)
+    this.agents.delete(sessionID)
+    const endpoint = this.endpoints.get(sessionID)
+    if (endpoint) this.mcp?.unregister(endpoint.token)
+    this.endpoints.delete(sessionID)
     const record = (await this.host.storage.get(storageKey(sessionID))) as SessionRecord | undefined
     if (record?.agySessionId) {
       this.live.delete(record.agySessionId)
@@ -327,6 +388,9 @@ export class Bridge {
     if (method !== "session/update" || !params?.sessionId) return
     const update = params.update
     const sessionID = this.agyToSession.get(params.sessionId)
+    if (update?.sessionUpdate === "tool_call" && typeof update.name === "string" && update.name.startsWith(MCP_TOOL_PREFIX)) {
+      this.bridgedCalls.add(update.toolCallId)
+    }
     if (update?.sessionUpdate === "session_info_update" && sessionID && typeof update.title === "string" && update.title) {
       void this.adoptAgyTitle(sessionID, update.title)
     }
@@ -369,6 +433,13 @@ export class Bridge {
     if (typeof toolCall.toolCallId === "string" && toolCall.toolCallId.startsWith("interaction_")) {
       const optionId = await this.ask(sessionID, toolCall, options, turn?.signal)
       return optionId ? { outcome: { outcome: "selected", optionId } } : cancelled
+    }
+
+    // OpenCode's own tools enforce OpenCode's permission rules when they run; don't ask twice.
+    if (this.isBridgedCall(toolCall)) {
+      this.bridgedCalls.delete(toolCall.toolCallId)
+      const allow = Bridge.pick(options, ["allow_once", "allow_always"])
+      return allow ? { outcome: { outcome: "selected", optionId: allow } } : cancelled
     }
 
     const kind = typeof toolCall.kind === "string" ? toolCall.kind : "other"
@@ -416,6 +487,13 @@ export class Bridge {
     this.forms.delete(formID)
     const choice = answer?.choice
     return typeof choice === "string" ? choice : undefined
+  }
+
+  private isBridgedCall(toolCall: any): boolean {
+    if (!this.toolsEnabled) return false
+    if (typeof toolCall?.toolCallId === "string" && this.bridgedCalls.has(toolCall.toolCallId)) return true
+    const label = `${toolCall?.name ?? ""} ${toolCall?.title ?? ""}`
+    return label.split(/\s+/).some((word) => word.startsWith(MCP_TOOL_PREFIX))
   }
 
   /** Feeds `form.replied` / `form.cancelled` events from the plugin's event subscription. */
