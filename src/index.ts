@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import { Bridge, type BridgeOptions } from "./bridge.ts"
 import { type Catalog, type CatalogModel, defaultContext, listModels } from "./catalog.ts"
 import { KIND_HEADER, PROVIDER_ID } from "./model.ts"
-import { BRIDGE_KEY, createAntigravity } from "./sdk.ts"
+import { createAntigravity, registerBridge } from "./sdk.ts"
 import { ToolRunner } from "./tools.ts"
 
 const PACKAGE = "aisdk:" + new URL("./sdk.ts", import.meta.url).href
@@ -55,7 +55,7 @@ export default {
       list: () => runner.list(),
       call: (sessionID, agent, name, args, signal) => runner.call(sessionID, agent, name, args, signal),
     })
-    ;(globalThis as Record<symbol, unknown>)[BRIDGE_KEY] = bridge
+    const unregister = registerBridge(bridge)
 
     // Cache the model list per agy binary, so different installs (or a test stand-in) don't mix.
     let binary: string | undefined
@@ -208,9 +208,8 @@ export default {
 
     return () => {
       events.abort()
+      unregister()
       bridge.dispose()
-      const global = globalThis as Record<symbol, unknown>
-      if (global[BRIDGE_KEY] === bridge) delete global[BRIDGE_KEY]
     }
   },
 } satisfies Plugin.Plugin

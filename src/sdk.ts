@@ -1,13 +1,34 @@
 import type { Bridge } from "./bridge.ts"
 import { AntigravityLanguageModel } from "./model.ts"
 
-/** The plugin stores its bridge here so the provider module can find it, however OpenCode loads it. */
-export const BRIDGE_KEY = Symbol.for("opencode-antigravity.bridge")
+/**
+ * OpenCode loads the plugin once per location (directory), but the provider module can't see which
+ * plugin instance it belongs to. Every live instance registers its bridge here, on `globalThis` so the
+ * provider module finds it however OpenCode loads it. Unloading one location removes only its own bridge.
+ */
+const BRIDGES_KEY = Symbol.for("opencode-antigravity.bridges")
 
+function bridges(): Set<Bridge> {
+  const global = globalThis as Record<symbol, Set<Bridge> | undefined>
+  return (global[BRIDGES_KEY] ??= new Set())
+}
+
+/** Registers a plugin instance's bridge and returns the function that unregisters it. */
+export function registerBridge(bridge: Bridge): () => void {
+  const set = bridges()
+  set.delete(bridge)
+  set.add(bridge)
+  return () => {
+    set.delete(bridge)
+  }
+}
+
+/** The most recently loaded bridge that is still live. */
 export function getBridge(): Bridge {
-  const bridge = (globalThis as Record<symbol, Bridge | undefined>)[BRIDGE_KEY]
-  if (!bridge) throw new Error("The opencode-antigravity plugin is not loaded. Add it to `plugins` in opencode.json(c).")
-  return bridge
+  let latest: Bridge | undefined
+  for (const bridge of bridges()) latest = bridge
+  if (!latest) throw new Error("The opencode-antigravity plugin is not loaded. Add it to `plugins` in opencode.json(c).")
+  return latest
 }
 
 /**
